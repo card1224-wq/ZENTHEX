@@ -365,6 +365,7 @@ async def _start_bot(config: StartConfig, Authorization: str | None, db: Session
 
     bot_state.target_yield = requested_target
     bot_state.stop_loss_yield = requested_stop
+    bot_state.recovery_manage_only = False
     bot_state.daily_max_loss_pct = 0.015
     bot_state.max_consecutive_loss = 2
     bot_state.exit_mode = config.exitMode if config.exitMode in ["fixed", "trailing"] else "fixed"
@@ -763,3 +764,148 @@ async def analysis_report(Authorization: str = Header(None), db: Session = Depen
                          '이 자료만으로 전략 변경 후 수익을 보장하거나 비교할 수 없습니다.'],
     }, headers={'Cache-Control': 'no-store',
                 'Content-Disposition': 'attachment; filename="zenthex-trading-report.json"'})
+
+# Recovery never places an order. Protection starts only on a separate owner action.
+class RecoveryConfig(UpbitKeyCheck):
+    model_config = ConfigDict(allow_inf_nan=False)
+    expectedQuantity: float = Field(gt=0)
+    inspectionId: str = ''
+    accepted: bool = False
+
+class RecoveryProtection(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    trailingStartYield: float = Field(gt=1, le=1.5)
+    trailingDropPct: float = Field(ge=0.0015, le=0.05)
+    stopLossYield: float = Field(ge=0.5, lt=1)
+    accepted: bool = False
+
+
+def recovery_owner(authorization, db):
+    user = require_trading_permission(authorization, db)
+    if user.role != 'owner' or not getattr(user, 'is_active', False) or getattr(user, 'approval_status', None) != 'approved':
+        raise HTTPException(403, '승인된 활성 대표 계정만 주문 복구를 할 수 있습니다.')
+    if ENGINE_TASK is not None and not ENGINE_TASK.done():
+        raise HTTPException(409, '엔진 실행 중입니다. 주문 기록을 바꾸지 않습니다.')
+    if bot_state.state not in {TradingState.ERROR, TradingState.STOPPED}:
+        raise HTTPException(409, '엔진 정지 상태에서만 복구할 수 있습니다.')
+    if bot_state.owner_user_id not in {None, user.id}:
+        raise HTTPException(403, '다른 사용자의 엔진입니다.')
+    return user
+
+
+async def recovery_snapshot(config, user):
+    from trading.recovery import reconcile
+    access, secret = clean_api_key(config.accessKey), clean_api_key(config.secretKey)
+    if not access or not secret:
+        raise HTTPException(400, '조회 전용 대조를 위해 기존 업비트 키를 입력하세요. 키는 저장하지 않습니다.')
+    client = pyupbit.Upbit(access, secret)
+    try:
+        snapshot, guard = await reconcile(client, user.id)
+    except PermissionError:
+        raise HTTPException(403, '저장 주문의 대표 계정과 다릅니다.')
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(409, str(error))
+    except Exception:
+        raise HTTPException(502, '거래소 조회에 실패했습니다. 주문 기록과 엔진을 변경하지 않았습니다.')
+    if not math.isclose(snapshot['quantity'], config.expectedQuantity, rel_tol=0, abs_tol=1e-8):
+        raise HTTPException(409, '입력한 보유 수량과 확정 체결 수량이 다릅니다.')
+    return snapshot, guard, client
+
+
+@router.post('/recovery/inspect')
+async def inspect_recovery(config: RecoveryConfig, Authorization: str = Header(None), db: Session = Depends(get_db)):
+    async with ENGINE_CONTROL_LOCK:
+        user = recovery_owner(Authorization, db)
+        snapshot, _, _ = await recovery_snapshot(config, user)
+        return JSONResponse({'status': 'success', **snapshot, 'ordersSubmitted': False}, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/recovery/restore')
+async def restore_recovery(config: RecoveryConfig, Authorization: str = Header(None), db: Session = Depends(get_db)):
+    from trading.recovery import read_guard
+    from trading.orders import guard_path, save_guard
+    import shutil, time
+    async with ENGINE_CONTROL_LOCK:
+        user = recovery_owner(Authorization, db)
+        if not config.accepted or not config.inspectionId:
+            raise HTTPException(400, '체결 조회 결과 확인과 복구 동의가 필요합니다.')
+        snapshot, guard, client = await recovery_snapshot(config, user)
+        if config.inspectionId != snapshot['inspectionId']:
+            raise HTTPException(409, '조회 이후 기록이 바뀌었습니다. 다시 조회하세요.')
+        if bot_state.held_btc > 0 and (bot_state.active_ticker != snapshot['ticker'] or not math.isclose(bot_state.held_btc, snapshot['quantity'], rel_tol=0, abs_tol=1e-8)):
+            raise HTTPException(409, '기존 엔진 보유 수량과 다릅니다.')
+        # All exchange reads have completed. No await until the paused state is restored.
+        _, digest = read_guard()
+        if digest != snapshot['inspectionId']:
+            raise HTTPException(409, '복구 기록이 바뀌었습니다.')
+        path = guard_path()
+        backup = path.with_name('recovery-backup-' + str(time.time_ns()) + '.json')
+        shutil.copy2(path, backup)
+        os.chmod(backup, 0o600)
+        save_guard('holding', ticker=snapshot['ticker'], owner_user_id=user.id,
+                   order_uuid=guard['order_uuid'], quantity=snapshot['quantity'],
+                   entry_cost=snapshot['entryCost'], prior_quantity=0, recovered=True)
+        b = bot_state
+        b.upbit = client
+        b.owner_user_id = user.id
+        b.trading_mode = 'real'
+        b.exchange = 'upbit'
+        b.is_real_key = True
+        b.active_ticker = b.selected_ticker = snapshot['ticker']
+        b.balance = snapshot['cashBalance']
+        b.held_btc = snapshot['quantity']
+        b.avg_buy_price = snapshot['averagePrice']
+        b.entry_krw = snapshot['funds']
+        b.entry_cost_krw = snapshot['entryCost']
+        b.fee_rate = exchange_fee_rate('upbit')
+        b.entry_count = b.entry_slices = 1
+        b.entry_mode = 'single'
+        b.auto_restart_after_profit = False
+        b.recovery_manage_only = True
+        b.peak_yield = 1.0
+        b.last_order_uuid = guard['order_uuid']
+        b.last_order_side = 'BUY'
+        b.last_order_status = snapshot['orderState']
+        b.state = TradingState.STOPPED
+        b.decision_note = '실제 체결·가용 잔고를 대조해 보유분을 복구했습니다. 자동 보호는 별도 시작이 필요합니다. 과거 최고가는 알 수 없습니다.'
+        log_trade('[Recovery] 체결·잔고 대조 완료. 보유분만 복구하고 정지 유지. 주문 없음.')
+        return JSONResponse({'status': 'success', **snapshot, 'state': b.state, 'ordersSubmitted': False}, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/recovery/protect')
+async def protect_recovery(config: RecoveryProtection, Authorization: str = Header(None), db: Session = Depends(get_db)):
+    global ENGINE_TASK
+    from trading.recovery import reconcile
+    from trading.engine import executable_exit_price
+    async with ENGINE_CONTROL_LOCK:
+        user = recovery_owner(Authorization, db)
+        if not config.accepted or not bot_state.recovery_manage_only or not bot_state.upbit:
+            raise HTTPException(409, '보유분 복구와 자동 매도 동의가 먼저 필요합니다.')
+        if os.getenv('ZENTHEX_ENABLE_LIVE_TRADING', 'false').lower() != 'true' or admin_kill_switch():
+            raise HTTPException(409, '실거래 잠금 또는 긴급 정지 상태입니다.')
+        if config.trailingDropPct >= config.trailingStartYield - 1:
+            raise HTTPException(400, '추적 하락폭은 시작 수익률보다 작아야 합니다.')
+        try:
+            snapshot, _ = await reconcile(bot_state.upbit, user.id)
+        except Exception:
+            raise HTTPException(409, '체결·잔고를 다시 대조하지 못했습니다. 보호를 시작하지 않았습니다.')
+        if not math.isclose(snapshot['quantity'], bot_state.held_btc, rel_tol=0, abs_tol=1e-8):
+            raise HTTPException(409, '복구 후 보유 수량이 바뀌었습니다.')
+        price = await asyncio.to_thread(executable_exit_price, snapshot['ticker'], snapshot['quantity'])
+        if price <= 0 or admin_kill_switch():
+            raise HTTPException(409, '현재 매도 호가 또는 긴급 정지 상태를 확인하세요.')
+        bot_state.exit_mode = 'trailing'
+        bot_state.trailing_start_yield = config.trailingStartYield
+        bot_state.trailing_drop_pct = config.trailingDropPct
+        bot_state.stop_loss_yield = config.stopLossYield
+        bot_state.peak_yield = max(1.0, net_yield(price))
+        bot_state.auto_restart_after_profit = False
+        bot_state.state = TradingState.HOLDING
+        bot_state.decision_note = '복구한 보유분만 추적 익절 감시 중입니다. 신규 매수·자동 재진입 없음. 최고가는 보호 재개 시점부터 측정합니다.'
+        ENGINE_TASK = asyncio.create_task(scalping_loop())
+        return JSONResponse({'status': 'success', 'state': 'HOLDING', 'manageOnly': True, 'peakFromResume': True}, headers={'Cache-Control': 'no-store'})
+
+
+def admin_kill_switch():
+    from admin.router import admin_state
+    return bool(admin_state.global_kill_switch)

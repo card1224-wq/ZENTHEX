@@ -37,6 +37,7 @@ class TradingState:
 class BotState:
     def __init__(self):
         self.state = TradingState.STOPPED
+        self.recovery_manage_only = False
         self.is_real_key = False
         self.trading_mode = "practice"
         self.exchange = "upbit"
@@ -521,7 +522,7 @@ def finish_profit_signal_exit(realized_pct: float) -> bool:
         send_push_notification("청산 결과 확인 필요", bot_state.decision_note)
         return False
     bot_state.consecutive_loss_count = 0
-    restart = bot_state.auto_restart_after_profit and not admin_state.global_kill_switch
+    restart = bot_state.auto_restart_after_profit and not bot_state.recovery_manage_only and not admin_state.global_kill_switch
     bot_state.state = TradingState.IDLE if restart else TradingState.STOPPED
     bot_state.decision_note = f"실제 체결 순수익 {realized_pct:+.2f}%. " + ("다음 후보를 탐색합니다." if restart else "엔진을 종료했습니다.")
     if restart:
@@ -691,6 +692,8 @@ async def sell_current_position(reason: str, tag: str = "SELL", price_hint: floa
     return True, exit_pct
 
 async def execute_entry_order(invest_krw: float, price: float, reason: str) -> bool:
+    if bot_state.recovery_manage_only:
+        raise RuntimeError("복구 보유분 관리 중에는 신규 매수할 수 없습니다.")
     if admin_state.global_kill_switch or bot_state.state == TradingState.STOPPED:
         return False
     if invest_krw < 5000:
@@ -756,16 +759,26 @@ async def execute_entry_order(invest_krw: float, price: float, reason: str) -> b
 
 async def scalping_loop():
     mode_label = "실거래" if is_live_trading_mode() else "전략 체험"
-    log_trade(f"[Signal Guard] {mode_label} 엔진 시작: 코인 선택 -> 조건 검증 -> 목표 도달 시 자동 종료")
+    log_trade(f"[Signal Guard] {mode_label} 엔진 시작: " + ("복구 보유분 보호만 · 신규 매수 없음" if bot_state.recovery_manage_only else "코인 선택 -> 조건 검증 -> 목표 도달 시 자동 종료"))
     bot_state.decision_note = f"{mode_label} 엔진 시작. 상승 후보를 찾기 위해 전체 KRW 마켓을 확인합니다."
     bot_state.current_score = 0.0
-    bot_state.state = TradingState.IDLE
+    if bot_state.recovery_manage_only:
+        if bot_state.held_btc <= 0 or bot_state.entry_cost_krw <= 0:
+            bot_state.state = TradingState.ERROR
+            return
+        bot_state.state = TradingState.HOLDING
+        bot_state.decision_note = "복구 보유분만 추적 익절·손절 감시 중입니다. 신규 매수 없음."
+    else:
+        bot_state.state = TradingState.IDLE
     if is_live_trading_mode():
         await refresh_real_balances()
     bot_state.initial_daily_balance = bot_state.balance
 
     while bot_state.state not in [TradingState.ERROR, TradingState.STOPPED]:
         try:
+            if bot_state.recovery_manage_only and bot_state.state != TradingState.HOLDING:
+                bot_state.state = TradingState.STOPPED
+                break
             if admin_state.global_kill_switch and bot_state.held_btc <= 0:
                 bot_state.decision_note = "대표 긴급 정지가 켜져 있어 신규 매매를 차단하고 있습니다."
                 log_trade("[CEO Kill Switch] 전체 정지 활성화. 신규 매매를 차단합니다.")
@@ -923,7 +936,8 @@ async def scalping_loop():
                         f"목표 {(bot_state.target_yield - 1.0) * 100:.2f}%, 손절 {(bot_state.stop_loss_yield - 1.0) * 100:.2f}%{protection_note}"
                     )
                 if (
-                    not should_take_profit
+                    not bot_state.recovery_manage_only
+                    and not should_take_profit
                     and
                     bot_state.entry_mode == "split"
                     and bot_state.entry_count < bot_state.entry_slices
@@ -950,7 +964,7 @@ async def scalping_loop():
                             break
                         await asyncio.sleep(2)
                         continue
-                if not should_take_profit and not should_profit_protect and bot_state.stop_loss_yield < current_yield < 1.0:
+                if not bot_state.recovery_manage_only and not should_take_profit and not should_profit_protect and bot_state.stop_loss_yield < current_yield < 1.0:
                     weak_exit, weak_note = await asyncio.to_thread(position_momentum_is_weak, bot_state.active_ticker)
                     if weak_exit:
                         bot_state.decision_note = f"{bot_state.active_ticker} 보유 코인 힘 약화 감지: {weak_note}. 시장가 청산 후 체결 결과를 확인합니다."

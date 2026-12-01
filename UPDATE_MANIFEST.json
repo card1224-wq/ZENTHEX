@@ -1,17 +1,13 @@
 {
-  "version": "2026-11-28-web-household-live-weak-exit-stop",
-  "baseCommit": "31a92a0292a5191dbfd5ac04274bae97a696cb8e",
-  "instructions": "Web ledger links and live weakness-exit stop. Deploy with live trading locked and engine/orders/Studio idle. No unlock or order start.",
+  "version": "2026-12-02-confirmed-buy-recovery",
+  "baseCommit": "d8e1f3d75bbb308623afe8b8e6751e37e6ebb399",
+  "instructions": "Recovery guard remains intact. Automatic deployment stays blocked. Explicit operator-run pinned repair installs code only; restore is paused; automatic sell protection requires a separate owner action. No live orders or private exchange access performed.",
   "validation": {
-    "offlineTests": 125,
-    "httpSmokeChecks": 10,
-    "javascriptSyntaxChecks": 4,
+    "offlineTests": 145,
+    "httpSmokeChecks": 6,
+    "javascriptSyntaxChecks": 1,
     "liveOrdersExecuted": false,
-    "realAIImageGenerated": false,
-    "awsUpdated": false,
-    "githubUpdated": false,
-    "comparisonHttpSmokeChecks": 6,
-    "packagedBaseTests": 105
+    "serverUpdated": false
   },
   "files": [
     {
@@ -64,7 +60,7 @@
     },
     {
       "path": "static/finance.html",
-      "sha256": "29776859336ddebe01925834c1b255cc326391a9d2b1cf3f79aceb99bc3d65d0"
+      "sha256": "1935a23370799a7f54e3cc785f457e4e925bf0211dc4f8b0b9ffdbaa415ff0bf"
     },
     {
       "path": "static/network-status.js",
@@ -96,7 +92,7 @@
     },
     {
       "path": "trading/engine.py",
-      "sha256": "ca7599f5d680a1dc090423c931ed84e1b90ca581aeeb49d8fff432a243d72180"
+      "sha256": "0fb28661e1bdc5c4437aac105b23c27196147a7e5be572f3c7137bd04a0308ca"
     },
     {
       "path": "trading/network.py",
@@ -104,11 +100,11 @@
     },
     {
       "path": "trading/orders.py",
-      "sha256": "691968d2891dc83b698b63c033ff9b406fb0a81be83c02b36f29cd30c84d769c"
+      "sha256": "fc62e53795ad4895e516271c0b5371bc1568e4e3cfefe37542596803e2b27fa9"
     },
     {
       "path": "trading/router.py",
-      "sha256": "d627c7badac91fe6354917ae1e9de53023be73de073adb976554ec4cfa3482fe"
+      "sha256": "e7e7504f53b857ae155543d5973a7da9d6e25a19aec22173c0126f25ddeeba80"
     },
     {
       "path": "auth/hash.py",
@@ -317,14 +313,43 @@
     {
       "path": "tests/test_web_household_exit.py",
       "sha256": "9c066b6ebd0b97cc2b4fa829d0bd611f3ebdc1d2081e3cb4d98c6fb719a9d6d8"
+    },
+    {
+      "path": "trading/recovery.py",
+      "sha256": "d2d82f8884ee948180cbef9e81af040609442562c0075207f3c0f2094fc4a09b"
+    },
+    {
+      "path": "static/recovery.html",
+      "sha256": "024c1bba7667cbea3628d8fc2d3045d10eb285ae3b3fe3d648354fdba535ceec"
+    },
+    {
+      "path": "static/recovery.js",
+      "sha256": "7fe465d9225f86eabb5c8f9a8bd9022f9e5570dc911fc3d3470a0bec32a2161c"
+    },
+    {
+      "path": "tests/test_order_recovery.py",
+      "sha256": "acdb34090f69496de187fedaccca844a052fd92c02ab1176043ade231216ad02"
+    },
+    {
+      "path": "deploy/install_recovery_hotfix.py",
+      "sha256": "6256c9d273fdbb13c58561a5bf503b322ea5ecf6b3b5d5207c3b9f8a829c7d20"
+    },
+    {
+      "path": "ORDER_RECOVERY_20261202.md",
+      "sha256": "4eb0d930481d4f218f46c9b4f610bed634b174dc8119661822bfe0c78cc0683b"
     }
   ],
   "patchFiles": [
-    "static/index.html",
-    "static/account.html",
+    "trading/orders.py",
+    "trading/recovery.py",
+    "trading/router.py",
     "trading/engine.py",
-    "tests/test_web_household_exit.py",
-    "PRODUCT_REQUIREMENTS_20261121.md",
-    "ZENTHEX_MASTER_PLAN.md"
+    "static/recovery.html",
+    "static/recovery.js",
+    "static/finance.html",
+    "tests/test_order_recovery.py",
+    "deploy/install_recovery_hotfix.py",
+    "ORDER_RECOVERY_20261202.md",
+    "UPDATE_MANIFEST.json"
   ]
 }

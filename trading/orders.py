@@ -31,24 +31,51 @@ def clear_guard():
     guard_path().unlink(missing_ok=True)
 
 
+async def read_order_with_retry(client, order_id, *, state=None, expect_list=False, attempts=3, pause=0.25):
+    """Retry GET only; order submissions must never be retried automatically."""
+    kwargs = {"state": state} if state else {}
+    for attempt in range(attempts):
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(client.get_order, order_id, **kwargs), timeout=10)
+        except (OSError, ValueError):
+            result = None
+        expected = list if expect_list else dict
+        if isinstance(result, expected) and not (isinstance(result, dict) and result.get("error")):
+            return result
+        if isinstance(result, dict) and result.get("error"):
+            break
+        if attempt + 1 < attempts:
+            await asyncio.sleep(pause)
+    raise RuntimeError("주문 조회 응답을 확인하지 못했습니다. 신규 주문 없이 복구 기록을 유지합니다.")
+
+
+def confirmed_fill(order):
+    if order.get("state") not in {"done", "cancel"}:
+        raise ValueError("주문이 아직 종결되지 않았습니다.")
+    try:
+        trades = order.get("trades") or []
+        qty = sum(float(t["volume"]) for t in trades)
+        funds = sum(float(t["funds"]) for t in trades)
+        fee = float(order["paid_fee"])
+        executed = float(order["executed_volume"])
+        if (not all(math.isfinite(v) for v in (qty, funds, fee, executed))
+                or any(not math.isfinite(float(t[k])) or float(t[k]) <= 0 for t in trades for k in ("volume", "funds"))
+                or qty <= 0 or funds <= 0 or fee < 0
+                or not math.isclose(qty, executed, rel_tol=1e-6, abs_tol=1e-12)):
+            raise ValueError()
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError("확정 체결량/대금/수수료가 불완전합니다. 거래소에서 확인하세요.") from error
+    return {"quantity": qty, "funds": funds, "fee": fee, "state": order["state"]}
+
+
 async def wait_for_fill(client, order_id: str, *, timeout: float = 20, poll: float = 0.5):
     if not order_id or not hasattr(client, "get_order"):
         raise RuntimeError("주문 확인용 ID/API가 없습니다. 거래소에서 주문을 확인하세요.")
     deadline = time.monotonic() + timeout
     while True:
-        order = await asyncio.to_thread(client.get_order, order_id)
-        if not isinstance(order, dict) or order.get("error"):
-            raise RuntimeError("주문 조회 실패. 자동 재주문하지 않고 수동 확인을 기다립니다.")
+        order = await read_order_with_retry(client, order_id)
         if order.get("state") in {"done", "cancel"}:
-            trades = order.get("trades") or []
-            qty = sum(float(t["volume"]) for t in trades)
-            funds = sum(float(t["funds"]) for t in trades)
-            fee = float(order.get("paid_fee") or 0)
-            executed = float(order.get("executed_volume") or 0)
-            values = (qty, funds, fee, executed)
-            if not all(math.isfinite(v) for v in values) or qty <= 0 or funds <= 0 or fee < 0 or not math.isclose(qty, executed, rel_tol=1e-6, abs_tol=1e-12):
-                raise RuntimeError("확정 체결량/대금/수수료가 불완전합니다. 거래소에서 확인하세요.")
-            return {"quantity": qty, "funds": funds, "fee": fee, "state": order["state"]}
+            return confirmed_fill(order)
         if time.monotonic() >= deadline:
             raise RuntimeError("체결 확인 시간 초과. 주문이 살아 있을 수 있어 자동 재주문하지 않습니다.")
         await asyncio.sleep(poll)
