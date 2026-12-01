@@ -768,7 +768,7 @@ async def analysis_report(Authorization: str = Header(None), db: Session = Depen
 # Recovery never places an order. Protection starts only on a separate owner action.
 class RecoveryConfig(UpbitKeyCheck):
     model_config = ConfigDict(allow_inf_nan=False)
-    expectedQuantity: float = Field(gt=0)
+    expectedQuantity: float | None = Field(default=None, gt=0)
     inspectionId: str = ''
     accepted: bool = False
 
@@ -807,7 +807,7 @@ async def recovery_snapshot(config, user):
         raise HTTPException(409, str(error))
     except Exception:
         raise HTTPException(502, '거래소 조회에 실패했습니다. 주문 기록과 엔진을 변경하지 않았습니다.')
-    if not math.isclose(snapshot['quantity'], config.expectedQuantity, rel_tol=0, abs_tol=1e-8):
+    if config.expectedQuantity is not None and not math.isclose(snapshot['quantity'], config.expectedQuantity, rel_tol=0, abs_tol=1e-8):
         raise HTTPException(409, '입력한 보유 수량과 확정 체결 수량이 다릅니다.')
     return snapshot, guard, client
 

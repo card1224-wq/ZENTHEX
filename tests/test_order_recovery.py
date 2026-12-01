@@ -140,10 +140,34 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException):await routes.protect_recovery(config,'Bearer test',None)
         finally:engine.admin_state.global_kill_switch=False
 
+    async def test_automatic_inspection_requires_no_manually_entered_quantity(self):
+        config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret')
+        self.assertIsNone(config.expectedQuantity)
+        raw=orders.guard_path().read_bytes()
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+            response=await routes.inspect_recovery(config,'Bearer test',None)
+        self.assertEqual(json.loads(response.body)['quantity'],2)
+        self.assertEqual(orders.guard_path().read_bytes(),raw)
+        self.client.buy_market_order.assert_not_called()
+    async def test_automatic_restore_uses_exchange_quantity_and_stays_paused(self):
+        snapshot,_=await recovery.reconcile(self.client,1)
+        config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret',accepted=True,inspectionId=snapshot['inspectionId'])
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+            await routes.restore_recovery(config,'Bearer test',None)
+        self.assertEqual(engine.bot_state.held_btc,2)
+        self.assertEqual(engine.bot_state.state,'STOPPED')
+        self.client.sell_market_order.assert_not_called()
+    async def test_automatic_lookup_still_rejects_exchange_quantity_mismatch(self):
+        self.client.get_balances.return_value=[{'currency':'TRUMP','balance':'1','locked':'0'}]
+        config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret')
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+            with self.assertRaises(HTTPException):await routes.inspect_recovery(config,'Bearer test',None)
+        self.assertEqual(json.loads(orders.guard_path().read_text())['event'],'buy_pending')
+
 class RepairInstallerTests(unittest.TestCase):
     def setUp(self):
         import importlib.util
-        source=Path(__file__).resolve().parents[1]/'deploy/install_recovery_hotfix.py'
+        source=Path(__file__).resolve().parents[1]/getattr(self,'INSTALLER_PATH','deploy/install_recovery_hotfix.py')
         spec=importlib.util.spec_from_file_location('repair_installer_test',source)
         self.mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.mod)
         self.temp=tempfile.TemporaryDirectory();root=Path(self.temp.name)
@@ -189,3 +213,21 @@ class RepairInstallerTests(unittest.TestCase):
         self.guard.write_text(json.dumps({'event':'sell_pending'}))
         with self.assertRaises(RuntimeError):self.mod.main('/repo',self.revision)
         self.assertNotIn(['systemctl','stop','zenthex'],self.commands)
+
+class RepairAutoQuantityInstallerTests(RepairInstallerTests):
+    INSTALLER_PATH='deploy/install_recovery_auto_quantity.py'
+
+class RecoveryBrowserFlowTests(unittest.TestCase):
+    def test_inspect_and_restore_do_not_require_quantity_input(self):
+        import shutil,subprocess
+        if not shutil.which('node'):self.skipTest('Node required')
+        script=r'''
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const nodes={},calls=[];
+const context={console,Number,Error,JSON,localStorage:{getItem:()=> 'test-session'},window:{addEventListener:()=>{}},confirm:()=>true,
+ document:{getElementById(id){if(id==='quantity')throw Error('manual quantity input must not be used');return nodes[id]??=( {value:id==='access'?'test-access':id==='secret'?'test-secret':'',disabled:false,textContent:'',addEventListener:()=>{}});}},
+ fetch:async(url,options)=>{calls.push({url,body:JSON.parse(options.body)});return {ok:true,json:async()=>({quantity:2,ticker:'KRW-TRUMP',inspectionId:'test-digest',funds:200,buyFee:.1,entryCost:200.1,averagePrice:100,orderState:'done'})};}};
+vm.createContext(context);vm.runInContext(fs.readFileSync('static/recovery.js','utf8'),context);
+(async()=>{await nodes.inspect.onclick();assert.equal(nodes.restore.disabled,false);await nodes.restore.onclick();assert.equal(nodes.protect.disabled,false);assert.equal(calls.length,2);for(const c of calls)assert.equal('expectedQuantity' in c.body,false);assert(calls[0].url.endsWith('/inspect'));assert(calls[1].url.endsWith('/restore'));})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+        subprocess.run(['node','-e',script],cwd=Path(__file__).resolve().parents[1],check=True,capture_output=True,text=True)

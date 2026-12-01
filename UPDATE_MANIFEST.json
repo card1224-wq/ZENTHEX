@@ -1,10 +1,10 @@
 {
-  "version": "2026-12-02-confirmed-buy-recovery",
-  "baseCommit": "d8e1f3d75bbb308623afe8b8e6751e37e6ebb399",
-  "instructions": "Recovery guard remains intact. Automatic deployment stays blocked. Explicit operator-run pinned repair installs code only; restore is paused; automatic sell protection requires a separate owner action. No live orders or private exchange access performed.",
+  "version": "2026-12-02-auto-quantity-reconciliation",
+  "baseCommit": "a3863815c59d4d06db0eab24a055e4b1b4c90179",
+  "instructions": "Automatically query confirmed fills and available balances; no manual quantity input. Preserve guard and paused state. Install explicitly with install_recovery_auto_quantity.py while stopped; no orders or protection start.",
   "validation": {
-    "offlineTests": 145,
-    "httpSmokeChecks": 6,
+    "offlineTests": 152,
+    "httpSmokeChecks": 0,
     "javascriptSyntaxChecks": 1,
     "liveOrdersExecuted": false,
     "serverUpdated": false
@@ -104,7 +104,7 @@
     },
     {
       "path": "trading/router.py",
-      "sha256": "e7e7504f53b857ae155543d5973a7da9d6e25a19aec22173c0126f25ddeeba80"
+      "sha256": "79b248269de52db354e36057c233acc419891baccf67efdbb7d09af779177595"
     },
     {
       "path": "auth/hash.py",
@@ -320,15 +320,15 @@
     },
     {
       "path": "static/recovery.html",
-      "sha256": "024c1bba7667cbea3628d8fc2d3045d10eb285ae3b3fe3d648354fdba535ceec"
+      "sha256": "e8ed850bf3b40952cf170be8655b5b5f0f88a0bc882b518dbaa5e63c342fbdb5"
     },
     {
       "path": "static/recovery.js",
-      "sha256": "7fe465d9225f86eabb5c8f9a8bd9022f9e5570dc911fc3d3470a0bec32a2161c"
+      "sha256": "0d7985e874634adfc5683427c56e26b78685c03050a022a72c2e1369c364fbc8"
     },
     {
       "path": "tests/test_order_recovery.py",
-      "sha256": "acdb34090f69496de187fedaccca844a052fd92c02ab1176043ade231216ad02"
+      "sha256": "036b485e3090d528fcd9c9c7061ba9b94064bda1d594f7189f23d35673eb002c"
     },
     {
       "path": "deploy/install_recovery_hotfix.py",
@@ -336,19 +336,19 @@
     },
     {
       "path": "ORDER_RECOVERY_20261202.md",
-      "sha256": "4eb0d930481d4f218f46c9b4f610bed634b174dc8119661822bfe0c78cc0683b"
+      "sha256": "919a76e6c5bf8e229ae6b595cdc533cda0b2cfdd160b3a419641513a29bfc3dc"
+    },
+    {
+      "path": "deploy/install_recovery_auto_quantity.py",
+      "sha256": "e0c02762360f55e833f262d98cdd8c80957e16a38ca99276d5bdf77ac88d3403"
     }
   ],
   "patchFiles": [
-    "trading/orders.py",
-    "trading/recovery.py",
     "trading/router.py",
-    "trading/engine.py",
     "static/recovery.html",
     "static/recovery.js",
-    "static/finance.html",
     "tests/test_order_recovery.py",
-    "deploy/install_recovery_hotfix.py",
+    "deploy/install_recovery_auto_quantity.py",
     "ORDER_RECOVERY_20261202.md",
     "UPDATE_MANIFEST.json"
   ]
