@@ -1,0 +1,82 @@
+name: Zenthex AWS status
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/zenthex-aws-status.yml'
+      - '.github/zenthex-status-request.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zenthex-aws-status
+  cancel-in-progress: false
+
+jobs:
+  status:
+    if: github.repository == 'card1224-wq/ZENTHEX' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: zenthex-ops
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Read only server status through restricted AWS document
+        shell: bash
+        env:
+          AWS_REGION: ap-northeast-2
+          AWS_DEFAULT_REGION: ap-northeast-2
+          AWS_PAGER: ''
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, time, urllib.request, uuid
+          def aws(*args):
+              result = subprocess.run(['aws', *args, '--output', 'json'],
+                                      capture_output=True, text=True, timeout=40)
+              if result.returncode:
+                  raise SystemExit('AWS operation failed; no credentials or raw response printed')
+              return json.loads(result.stdout)
+          endpoint = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=sts.amazonaws.com'
+          request = urllib.request.Request(endpoint, headers={
+              'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(request, timeout=20) as response:
+              token = json.load(response)['value']
+          print('::add-mask::' + token, flush=True)
+          credentials = aws('sts', 'assume-role-with-web-identity',
+              '--role-arn', 'arn:aws:iam::933270760574:role/zenthex-ops-connection-GitHubOperationsRole-IWlx3yMrTvfC',
+              '--role-session-name', 'zenthex-status-' + os.environ['GITHUB_RUN_ID'],
+              '--web-identity-token', token, '--duration-seconds', '900')['Credentials']
+          for source, destination in [('AccessKeyId','AWS_ACCESS_KEY_ID'),
+                                      ('SecretAccessKey','AWS_SECRET_ACCESS_KEY'),
+                                      ('SessionToken','AWS_SESSION_TOKEN')]:
+              print('::add-mask::' + credentials[source], flush=True)
+              os.environ[destination] = credentials[source]
+          nonce = uuid.uuid4().hex
+          aws('ssm', 'send-command', '--instance-ids', 'mi-0177e4e3f7f8e178c',
+              '--document-name', 'ZenthexRestrictedOperations', '--document-version', '1',
+              '--parameters', json.dumps({'Action':['status'], 'RequestId':[nonce]}),
+              '--timeout-seconds', '60')
+          print('Status request accepted: ' + nonce, flush=True)
+          for attempt in range(24):
+              try:
+                  request = urllib.request.Request(
+                      'https://zenthex-saas.onrender.com/static/ops-result.json?request=' + nonce,
+                      headers={'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(request, timeout=5) as response:
+                      report = json.loads(response.read(16384))
+                  if report.get('requestId') == nonce and report.get('action') == 'status':
+                      if report.get('status') != 'completed':
+                          raise SystemExit('Server status check was blocked')
+                      print(json.dumps({key:report.get(key) for key in
+                          ['requestId','status','release','engineState','updatedAt']}))
+                      break
+              except (OSError, ValueError):
+                  pass
+              time.sleep(3)
+          else:
+              raise SystemExit('No matching server response; connection is not yet verified')
+          PY
