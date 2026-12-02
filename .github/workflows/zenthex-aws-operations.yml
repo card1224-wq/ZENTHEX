@@ -1,0 +1,133 @@
+name: Zenthex AWS operations
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Approved operation
+        type: choice
+        options: [status, deploy]
+        default: status
+        required: true
+  push:
+    branches: [main]
+    paths:
+      - '.github/zenthex-ops-request.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zenthex-aws-operations
+  cancel-in-progress: false
+
+jobs:
+  operation:
+    if: github.repository == 'card1224-wq/ZENTHEX' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: zenthex-ops
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Execute approved fixed operation through AWS IAM
+        shell: bash
+        env:
+          AWS_REGION: ap-northeast-2
+          AWS_DEFAULT_REGION: ap-northeast-2
+          AWS_PAGER: ''
+          OPS_EVENT: ${{ github.event_name }}
+          OPS_INPUT: ${{ inputs.operation }}
+          OPS_COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, subprocess, time, urllib.request, urllib.error, uuid
+          action = os.environ.get('OPS_INPUT') or 'status'
+          if os.environ['OPS_EVENT'] == 'push':
+              # Fetch only the request at this exact commit, never an arbitrary URL.
+              url = 'https://api.github.com/repos/card1224-wq/ZENTHEX/contents/.github/zenthex-ops-request.json?ref=' + os.environ['OPS_COMMIT']
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={'Accept':'application/vnd.github+json'}), timeout=15) as response:
+                      envelope = json.load(response)
+                  intent = json.loads(base64.b64decode(envelope['content']))
+              except urllib.error.HTTPError as error:
+                  if error.code != 404:
+                      raise SystemExit('Cannot verify operation request')
+                  raise SystemExit('No approved operation request at this commit')
+              if not isinstance(intent, dict) or set(intent) != {'operation','requestId'}:
+                  raise SystemExit('Invalid operation request')
+              if not isinstance(intent['requestId'], str) or not re.fullmatch('[0-9a-f]{32}',intent['requestId']):
+                  raise SystemExit('Invalid operation request ID')
+              action = intent['operation']
+          if action not in {'status','deploy'}:
+              raise SystemExit('Only status and deploy are allowed')
+          def aws(*args):
+              result = subprocess.run(['aws', *args, '--output', 'json'],
+                                      capture_output=True, text=True, timeout=40)
+              if result.returncode:
+                  raise SystemExit('AWS operation failed; no credentials or raw response printed')
+              return json.loads(result.stdout)
+          endpoint = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=sts.amazonaws.com'
+          request = urllib.request.Request(endpoint, headers={
+              'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(request, timeout=20) as response:
+              token = json.load(response)['value']
+          print('::add-mask::' + token, flush=True)
+          credentials = aws('sts', 'assume-role-with-web-identity',
+              '--role-arn', 'arn:aws:iam::933270760574:role/zenthex-ops-connection-GitHubOperationsRole-IWlx3yMrTvfC',
+              '--role-session-name', 'zenthex-ops-' + os.environ['GITHUB_RUN_ID'],
+              '--web-identity-token', token, '--duration-seconds', '900')['Credentials']
+          for source, destination in [('AccessKeyId','AWS_ACCESS_KEY_ID'),
+                                      ('SecretAccessKey','AWS_SECRET_ACCESS_KEY'),
+                                      ('SessionToken','AWS_SESSION_TOKEN')]:
+              print('::add-mask::' + credentials[source], flush=True)
+              os.environ[destination] = credentials[source]
+          nonce = intent['requestId'] if os.environ['OPS_EVENT'] == 'push' else uuid.uuid4().hex
+          if action == 'deploy':
+              with urllib.request.urlopen(urllib.request.Request(
+                  'https://api.github.com/repos/card1224-wq/ZENTHEX/git/ref/heads/main'),timeout=15) as head_response:
+                  head = json.load(head_response)
+              if head.get('object',{}).get('sha') != os.environ['OPS_COMMIT']:
+                  raise SystemExit('Main changed after this request; a fresh approval is required')
+          aws('ssm', 'send-command', '--instance-ids', 'mi-0177e4e3f7f8e178c',
+              '--document-name', 'ZenthexRestrictedOperations', '--document-version', '1',
+              '--parameters', json.dumps({'Action':[action], 'RequestId':[nonce]}),
+              '--timeout-seconds', '60')
+          print('Operation request accepted: ' + action + ' / ' + nonce, flush=True)
+          for attempt in range(24):
+              try:
+                  request = urllib.request.Request(
+                      'https://zenthex-saas.onrender.com/static/ops-result.json?request=' + nonce,
+                      headers={'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(request, timeout=5) as response:
+                      report = json.loads(response.read(16384))
+                  if report.get('requestId') == nonce and report.get('action') == action:
+                      expected = 'completed' if action == 'status' else 'queued'
+                      if report.get('status') != expected:
+                          raise SystemExit('Operation blocked by server safety checks; no deployment confirmed')
+                      print(json.dumps({key:report.get(key) for key in
+                          ['requestId','status','release','engineState','updatedAt']}))
+                      if action == 'deploy':
+                          # A queue acknowledgement is not deployment success.
+                          for check in range(60):
+                              try:
+                                  with urllib.request.urlopen(urllib.request.Request(
+                                      'https://zenthex-saas.onrender.com/api/health',
+                                      headers={'Cache-Control':'no-cache'}),timeout=5) as health_response:
+                                      health = json.load(health_response)
+                                  if health.get('release') == os.environ['OPS_COMMIT']:
+                                      print('DEPLOYMENT_VERIFIED: ' + health['release'])
+                                      break
+                              except (OSError,ValueError):
+                                  pass
+                              time.sleep(3)
+                          else:
+                              raise SystemExit('Deployment queued but expected release not verified')
+                      break
+              except (OSError, ValueError):
+                  pass
+              time.sleep(3)
+          else:
+              raise SystemExit('No matching server response; connection is not yet verified')
+          PY
