@@ -101,8 +101,10 @@ async def reconcile_flat(client, user_id):
     if order.get('uuid') != order_id or order.get('market') != ticker or order.get('side') != 'bid':
         raise ValueError('저장한 매수 주문과 조회한 주문이 다릅니다.')
     confirmed_fill(order)
-    if 'remaining_volume' not in order or number(order['remaining_volume']) != 0:
-        raise ValueError('매수 주문 잔여 수량을 확인할 수 없습니다.')
+    # confirmed_fill requires a terminal done/cancel state and consistent actual fills.
+    # Historical remaining_volume can be omitted/null for quote-sized buys, or
+    # nonzero for a cancelled remainder. Current balances and both open-order
+    # states below, rather than a historical remainder, prove the account is flat.
     balances = await asyncio.wait_for(asyncio.to_thread(client.get_balances), timeout=15)
     if not isinstance(balances, list) or not balances:
         raise ValueError('실제 잔고 조회를 확인할 수 없습니다.')

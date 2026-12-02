@@ -12,12 +12,11 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class PinnedInstallerTests(unittest.TestCase):
     def setUp(self):
-        spec=importlib.util.spec_from_file_location('flat_installer',ROOT/'deploy/install_external_flat_recovery.py')
+        spec=importlib.util.spec_from_file_location('flat_installer',ROOT/getattr(self,'INSTALLER_PATH','deploy/install_external_flat_recovery.py'))
         self.mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.mod)
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
         self.app=self.root/'app';self.app.mkdir()
-        self.baseline={'trading/router.py','trading/recovery.py','static/recovery.html',
-                       'static/recovery.js','tests/test_order_recovery.py'}
+        self.baseline=set(getattr(self.mod,'BASELINE_FILES',['trading/router.py','trading/recovery.py','static/recovery.html','static/recovery.js','tests/test_order_recovery.py']))
         for name in self.mod.FILES:
             target=self.app/name;target.parent.mkdir(parents=True,exist_ok=True)
             if name in self.baseline:target.write_bytes(b'baseline')
@@ -62,7 +61,7 @@ class PinnedInstallerTests(unittest.TestCase):
             if name in self.baseline:self.assertEqual(target.read_bytes(),b'baseline')
             else:self.assertFalse(target.exists())
     def test_existing_local_modification_blocks_before_service_stop(self):
-        (self.app/'trading/router.py').write_bytes(b'local changes')
+        (self.app/'trading/recovery.py').write_bytes(b'local changes')
         with self.assertRaises(RuntimeError):self.mod.main('/repo',self.revision)
         self.assertNotIn(['systemctl','stop','zenthex'],self.commands)
     def test_unexpected_guard_blocks_before_service_stop(self):
@@ -70,7 +69,7 @@ class PinnedInstallerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):self.mod.main('/repo',self.revision)
         self.assertNotIn(['systemctl','stop','zenthex'],self.commands)
     def test_symlink_target_blocks_before_service_stop(self):
-        target=self.app/'trading/router.py';target.unlink();target.symlink_to(self.guard)
+        target=self.app/'trading/recovery.py';target.unlink();target.symlink_to(self.guard)
         with self.assertRaises(RuntimeError):self.mod.main('/repo',self.revision)
         self.assertEqual(self.guard.read_bytes(),self.raw)
         self.assertNotIn(['systemctl','stop','zenthex'],self.commands)

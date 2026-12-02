@@ -55,9 +55,28 @@ class ExternalFlatTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):await recovery.reconcile_flat(self.client,1)
             self.assertTrue(orders.recovery_required())
     async def test_nonterminal_wrong_order_or_missing_remainder_is_rejected(self):
-        for change in [{'state':'wait'},{'market':'KRW-BTC'},{'side':'ask'},{'uuid':'other'},{'remaining_volume':None}]:
+        for change in [{'state':'wait'},{'market':'KRW-BTC'},{'side':'ask'},{'uuid':'other'}]:
             self.client.get_order.side_effect=lambda oid,**kw: [] if kw else {**terminal_buy(),**change}
             with self.assertRaises((ValueError,TypeError)):await recovery.reconcile_flat(self.client,1)
+    async def test_terminal_market_buy_uses_current_flat_proof_not_historical_remainder(self):
+        for state in ('done','cancel'):
+            for remainder in (None, '0', '0.00000001', 'missing'):
+                data={**terminal_buy(),'state':state,'ord_type':'price','remaining_volume':remainder}
+                if remainder=='missing':data.pop('remaining_volume')
+                self.client.get_order.side_effect=lambda oid,**kw: [] if kw else data
+                result,_=await recovery.reconcile_flat(self.client,1)
+                self.assertEqual(result['quantity'],0)
+                self.assertEqual(orders.guard_path().read_bytes(),self.raw)
+    async def test_missing_remainder_never_bypasses_nonterminal_or_current_holdings(self):
+        data={**terminal_buy(),'ord_type':'price','state':'wait'}
+        data.pop('remaining_volume')
+        self.client.get_order.side_effect=lambda oid,**kw: [] if kw else data
+        with self.assertRaises(ValueError):await recovery.reconcile_flat(self.client,1)
+        data['state']='cancel'
+        self.client.get_balances.return_value=[{'currency':'KRW','balance':'1000'},
+            {'currency':'TRUMP','balance':'0.00000001','locked':'0'}]
+        with self.assertRaises(ValueError):await recovery.reconcile_flat(self.client,1)
+        self.assertTrue(orders.recovery_required())
     async def test_confirm_rechecks_archive_stops_and_records_no_trade(self):
         snapshot,_=await recovery.reconcile_flat(self.client,1)
         config=routes.RecoveryConfig(accessKey='test',secretKey='test',accepted=True,inspectionId=snapshot['inspectionId'])
