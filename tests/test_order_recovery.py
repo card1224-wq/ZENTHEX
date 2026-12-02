@@ -77,7 +77,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def restore(self):
         snapshot,_=await recovery.reconcile(self.client,1)
         config=self.config.model_copy(update={'accepted':True,'inspectionId':snapshot['inspectionId']})
-        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes,'UpbitClient',return_value=self.client):
             return await routes.restore_recovery(config,'Bearer test',None)
     async def test_restore_preserves_guard_and_stays_stopped_without_order(self):
         await self.restore()
@@ -91,7 +91,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrong_quantity_and_stale_inspection_keep_pending(self):
         for change in [{'expectedQuantity':3},{'inspectionId':'stale'}]:
             config=self.config.model_copy(update={'accepted':True,'inspectionId':'stale',**change})
-            with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+            with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes,'UpbitClient',return_value=self.client):
                 with self.assertRaises(HTTPException):await routes.restore_recovery(config,'Bearer test',None)
             self.assertEqual(json.loads(orders.guard_path().read_text())['event'],'buy_pending')
     async def test_subscriber_and_active_task_cannot_restore(self):
@@ -144,7 +144,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret')
         self.assertIsNone(config.expectedQuantity)
         raw=orders.guard_path().read_bytes()
-        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes,'UpbitClient',return_value=self.client):
             response=await routes.inspect_recovery(config,'Bearer test',None)
         self.assertEqual(json.loads(response.body)['quantity'],2)
         self.assertEqual(orders.guard_path().read_bytes(),raw)
@@ -152,7 +152,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_automatic_restore_uses_exchange_quantity_and_stays_paused(self):
         snapshot,_=await recovery.reconcile(self.client,1)
         config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret',accepted=True,inspectionId=snapshot['inspectionId'])
-        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes,'UpbitClient',return_value=self.client):
             await routes.restore_recovery(config,'Bearer test',None)
         self.assertEqual(engine.bot_state.held_btc,2)
         self.assertEqual(engine.bot_state.state,'STOPPED')
@@ -160,7 +160,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_automatic_lookup_still_rejects_exchange_quantity_mismatch(self):
         self.client.get_balances.return_value=[{'currency':'TRUMP','balance':'1','locked':'0'}]
         config=routes.RecoveryConfig(accessKey='test-access',secretKey='test-secret')
-        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes.pyupbit,'Upbit',return_value=self.client):
+        with patch.object(routes,'require_trading_permission',return_value=self.owner),patch.object(routes,'UpbitClient',return_value=self.client):
             with self.assertRaises(HTTPException):await routes.inspect_recovery(config,'Bearer test',None)
         self.assertEqual(json.loads(orders.guard_path().read_text())['event'],'buy_pending')
 

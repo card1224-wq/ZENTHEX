@@ -8,6 +8,7 @@ import asyncio
 import os
 import math
 import pyupbit
+from trading.upbit_client import UpbitClient
 
 from auth.router import get_current_user
 from database.session import get_db
@@ -96,7 +97,7 @@ def explain_upbit_auth_error(raw_error) -> str:
     return "업비트 인증에 실패했습니다. 자산조회/주문 권한, 허용 IP, Access/Secret 복사 상태를 확인하세요."
 
 def check_upbit_key(access_key: str, secret_key: str):
-    upbit = pyupbit.Upbit(access_key, secret_key)
+    upbit = UpbitClient(access_key, secret_key)
     balances = upbit.get_balances()
     if balances is None:
         return None, None, "업비트가 잔고 정보를 반환하지 않았습니다. 대부분 허용 IP 불일치, 권한 부족, 키 복사 오류입니다."
@@ -239,7 +240,7 @@ async def account_summary(config: UpbitKeyCheck, Authorization: str = Header(Non
         return {"status": "error", "message": "업비트 Access Key와 Secret Key를 모두 입력해야 합니다."}
 
     try:
-        upbit = pyupbit.Upbit(access_key, secret_key)
+        upbit = UpbitClient(access_key, secret_key)
         summary, error = await asyncio.to_thread(build_upbit_account_summary, upbit)
         if error:
             return {"status": "error", "message": error}
@@ -798,7 +799,7 @@ async def recovery_snapshot(config, user):
     access, secret = clean_api_key(config.accessKey), clean_api_key(config.secretKey)
     if not access or not secret:
         raise HTTPException(400, '조회 전용 대조를 위해 기존 업비트 키를 입력하세요. 키는 저장하지 않습니다.')
-    client = pyupbit.Upbit(access, secret)
+    client = UpbitClient(access, secret)
     try:
         snapshot, guard = await reconcile(client, user.id)
     except PermissionError:
@@ -909,3 +910,63 @@ async def protect_recovery(config: RecoveryProtection, Authorization: str = Head
 def admin_kill_switch():
     from admin.router import admin_state
     return bool(admin_state.global_kill_switch)
+
+
+async def flat_recovery_snapshot(config, user):
+    from trading.recovery import reconcile_flat
+    access, secret = clean_api_key(config.accessKey), clean_api_key(config.secretKey)
+    if not access or not secret:
+        raise HTTPException(400, '기존 업비트 키로 실제 주문과 잔고를 조회해야 합니다.')
+    if bot_state.held_btc != 0 or bot_state.avg_buy_price != 0:
+        raise HTTPException(409, '엔진에 보유분이 있어 외부 정리 기록을 확정할 수 없습니다.')
+    try:
+        return await reconcile_flat(UpbitClient(access, secret), user.id)
+    except PermissionError:
+        raise HTTPException(403, '저장 주문의 대표 계정과 다릅니다.')
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(409, str(error))
+    except Exception:
+        raise HTTPException(502, '거래소 대조 실패. 복구 기록을 변경하지 않았습니다.')
+
+
+@router.post('/recovery/flat/inspect')
+async def inspect_flat_recovery(config: RecoveryConfig, Authorization: str = Header(None), db: Session = Depends(get_db)):
+    async with ENGINE_CONTROL_LOCK:
+        user = recovery_owner(Authorization, db)
+        snapshot, _ = await flat_recovery_snapshot(config, user)
+        return JSONResponse({'status':'success', **snapshot}, headers={'Cache-Control':'no-store'})
+
+
+@router.post('/recovery/flat/close')
+async def close_flat_recovery(config: RecoveryConfig, Authorization: str = Header(None), db: Session = Depends(get_db)):
+    from trading.recovery import read_guard
+    from trading.orders import guard_path
+    import time
+    async with ENGINE_CONTROL_LOCK:
+        user = recovery_owner(Authorization, db)
+        if not config.accepted or not config.inspectionId:
+            raise HTTPException(400, '잔고 대조 결과 확인과 외부 정리 동의가 필요합니다.')
+        snapshot, guard = await flat_recovery_snapshot(config, user)
+        if snapshot['inspectionId'] != config.inspectionId:
+            raise HTTPException(409, '조회 후 주문 기록이 바뀌었습니다.')
+        _, digest = read_guard()
+        if digest != config.inspectionId:
+            raise HTTPException(409, '주문 기록이 바뀌었습니다.')
+        path = guard_path()
+        if path.is_symlink():
+            raise HTTPException(409, '복구 기록 경로를 확인해야 합니다.')
+        # Archive by atomic rename. A failed archive never clears the active guard.
+        archive = path.with_name('external-flat-' + str(time.time_ns()) + '.json')
+        os.rename(path, archive)
+        bot_state.upbit = None
+        bot_state.is_real_key = False
+        bot_state.recovery_manage_only = False
+        bot_state.owner_user_id = None
+        bot_state.trading_mode = 'practice'
+        bot_state.exchange = 'upbit'
+        bot_state.balance = snapshot['cashBalance']
+        bot_state.state = TradingState.STOPPED
+        bot_state.decision_note = '외부 정리 후 보유 0·미체결 없음을 대조했습니다. 엔진은 정지 상태이며 새 시작은 별도 요청해야 합니다.'
+        log_trade('[Recovery] 외부 정리 대조 완료. 원본 기록 보관, 엔진 정지 유지. 자동매매 성적 집계 없음.')
+        return JSONResponse({'status':'success', **snapshot, 'state':'STOPPED',
+            'message':bot_state.decision_note}, headers={'Cache-Control':'no-store'})
